@@ -17,13 +17,16 @@ const fullReply = content => ({ choices: [{ message: { role: 'assistant', conten
     tool_calls: [call(JSON.stringify({ content }))] }, finish_reason: 'tool_calls' }] });
 
 // Exercise actual capture, parsing and job finalization; replace only ST routing and disk persistence.
-async function loadBackend(serve = (_req, res) => res.end()) {
-    const context = vm.createContext({ Buffer, structuredClone, console, setTimeout, clearTimeout });
+async function loadBackend(serve = (_req, res) => res.end(), db = null) {
+    const context = vm.createContext({ db, Buffer, structuredClone, console, setTimeout, clearTimeout });
     const code = await readFile(new URL('../src/save-generate.js', import.meta.url), 'utf8');
     const source = new vm.SourceTextModule(code + `
-        persistGeneratedResult = async job => { job.status = 'completed'; job.testSaved = job.resultText; };
+        if (db) {
+            estimateGeneratedMessageFloor = async () => 1;
+            getSaveGenerateDb = async () => db;
+        } else persistGeneratedResult = async job => { job.status = 'completed'; job.testSaved = job.resultText; };
         persistSaveGenerateJob = async () => {};
-        export { createStreamingState, extractNonStreamingResult, validateSaveGenerateRequest, runSaveGenerateJob, sendCapturedGenerateResponse };
+        export { saveGenerateNow, cancelSaveGenerateJob, createStreamingState, extractNonStreamingResult, validateSaveGenerateRequest, runSaveGenerateJob, sendCapturedGenerateResponse };
     `, { context });
     await source.link(async specifier => {
         let exports;
@@ -197,4 +200,42 @@ test('a second call in a later chunk is rejected even after a valid first call',
         assert.throws(() => stream.push(Buffer.from(event(delta({ tool_calls: [next] })))), /additional tool/);
         assert.equal(stream.canSavePartial, false);
     }
+});
+
+test('save-now commits before disconnect, ignores repeated saves and a late cancel', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE save_generate_jobs(id TEXT PRIMARY KEY,user_handle,chat_id,status,created_at,updated_at,finished_at,expires_at,payload)');
+    const job = { id: 'manual', userHandle: 'test', save: { chatId: 'chat' }, descriptor: {},
+        generate: { stream: true, chat_completion_source: 'openai' } };
+    let persisted;
+    const api = await loadBackend((req, res) => {
+        req.socket.on('close', () => {
+            persisted = JSON.parse(db.prepare('SELECT payload FROM save_generate_jobs').get().payload);
+        });
+        res.write(event(delta({ content: '半句', reasoning_content: '思考' })));
+    }, db);
+    const writes = [];
+    const running = api.runSaveGenerateJob(job, { streamResponse: {
+        headersSent: true, on() {}, write(b) { writes.push(String(b)); }, end() { this.writableEnded = true; },
+    } });
+    await Promise.all([api.saveGenerateNow(job), api.saveGenerateNow(job)]);
+    await running;
+    await api.cancelSaveGenerateJob(job);
+    assert.equal(job.status, 'completed');
+    assert.equal(persisted.savedMessage.mes, '半句');
+    assert.equal(persisted.savedMessage.extra.reasoning, '思考');
+    assert.equal(db.prepare('SELECT total_changes() AS n').get().n, 1);
+    assert.match(writes.at(-1), /DONE/);
+    db.close();
+});
+
+test('save-now rejects empty content and leaves a stream intact on write failure', async () => {
+    const api = await loadBackend(undefined, { prepare() { throw new Error('disk full'); } });
+    const job = { status: 'streaming', descriptor: {}, generate: {}, resultText: ' ' };
+    await assert.rejects(api.saveGenerateNow(job), { status: 409 });
+    job.resultText = 'keep';
+    await assert.rejects(api.saveGenerateNow(job), /disk full/);
+    assert.equal(job.status, 'streaming');
+    assert.equal(job.resultText, 'keep');
 });

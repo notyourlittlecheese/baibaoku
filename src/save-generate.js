@@ -88,6 +88,16 @@ export function registerSaveGenerateEndpoints(router) {
         }
     });
 
+    router.post('/v1/chats/save-generate/:jobId/save-now', async (req, res) => {
+        try {
+            const job = await getSaveGenerateRawJobForRequest(req, req.params.jobId);
+            await saveGenerateNow(job);
+            res.json({ ok: true, data: serializeSaveGenerateJob(job) });
+        } catch (error) {
+            res.status(error.status || 500).json({ ok: false, error: true, message: error.message });
+        }
+    });
+
     router.post('/v1/chats/save-generate/:jobId/cancel', async (req, res) => {
         try {
             res.json({
@@ -328,7 +338,7 @@ async function runSaveGenerateJob(job, { streamResponse = null } = {}) {
     try {
         response = await invokeChatCompletionsGenerate(job, {
             onChunk: chunk => {
-                if (job.cancelRequested) {
+                if (job.cancelRequested || job.manuallySaved) {
                     return;
                 }
 
@@ -363,6 +373,11 @@ async function runSaveGenerateJob(job, { streamResponse = null } = {}) {
             },
         });
 
+        if (job.manuallySaved) {
+            writeStreamChunksToClient(streamResponse, clientOpen, [Buffer.from('data: [DONE]\n\n')]);
+            endStreamResponse(streamResponse, clientOpen);
+            return { job, response };
+        }
         touchSaveGenerateJob(job, { generateFinishedAt: Date.now() });
 
         if (job.cancelRequested) {
@@ -425,6 +440,11 @@ async function runSaveGenerateJob(job, { streamResponse = null } = {}) {
         endStreamResponse(streamResponse, clientOpen);
         return { job, response };
     } catch (error) {
+        if (job.manuallySaved) {
+            writeStreamChunksToClient(streamResponse, clientOpen, [Buffer.from('data: [DONE]\n\n')]);
+            endStreamResponse(streamResponse, clientOpen);
+            return { job, response };
+        }
         if (isSaveGenerateCancelError(error) || job.cancelRequested) {
             await cancelSaveGenerateJob(job);
             endStreamResponse(streamResponse, clientOpen);
@@ -456,7 +476,8 @@ async function finishGeneratedResult(job, result) {
     });
 
     try {
-        await persistGeneratedResult(job);
+        job.completion = persistGeneratedResult(job);
+        await job.completion;
     } catch (error) {
         await failSaveGenerateJob(job, error);
     }
@@ -920,21 +941,77 @@ function extractNonStreamingResult(bodyText, chatCompletionSource) {
     };
 }
 
-async function persistGeneratedResult(job) {
-    const now = Date.now();
-    const message = makeAssistantMessage(job, now);
-    const savedMessageFloor = await estimateGeneratedMessageFloor(job);
+function writeSaveGenerateJob(db, job) {
+    const payload = serializeSaveGenerateJobForPersistence(job);
+    const expiresAt = Number(job.updatedAt || Date.now()) + SAVE_GENERATE_JOB_TTL_MS;
+    db.prepare(`
+        INSERT INTO save_generate_jobs (
+            id,
+            user_handle,
+            chat_id,
+            status,
+            created_at,
+            updated_at,
+            finished_at,
+            expires_at,
+            payload
+        )
+        VALUES (@id, @userHandle, @chatId, @status, @createdAt, @updatedAt, @finishedAt, @expiresAt, @payload)
+        ON CONFLICT(id) DO UPDATE SET
+            user_handle = excluded.user_handle,
+            chat_id = excluded.chat_id,
+            status = excluded.status,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            finished_at = excluded.finished_at,
+            expires_at = excluded.expires_at,
+            payload = excluded.payload
+    `).run({
+        id: job.id,
+        userHandle: job.userHandle,
+        chatId: normalizeChatId(job.save?.chatId || job.save?.file_name),
+        status: job.status,
+        createdAt: Number(job.createdAt || Date.now()),
+        updatedAt: Number(job.updatedAt || Date.now()),
+        finishedAt: job.finishedAt || null,
+        expiresAt,
+        payload: JSON.stringify(payload),
+    });
+}
 
-    touchSaveGenerateJob(job, {
+// Finish all asynchronous preparation before taking the snapshot. No chunk,
+// cancel or second save can interleave with the synchronous SQLite commit.
+async function saveGenerateNow(job) {
+    if (job.status === 'persisting' && job.completion) await job.completion;
+    if (isSaveGenerateSavedStatus(job.status)) return;
+    if (job.status !== 'streaming' || !job.resultText?.trim()) {
+        throwHttpError('当前没有可保存的流式正文', 409);
+    }
+    await persistGeneratedResult(job, true);
+    if (job.status === 'persisting' && job.completion) await job.completion;
+    if (!isSaveGenerateSavedStatus(job.status)) throwHttpError('任务已停止或保存失败', 409);
+}
+
+async function persistGeneratedResult(job, manual = false) {
+    const savedMessageFloor = await estimateGeneratedMessageFloor(job);
+    const db = await getSaveGenerateDb(job.descriptor?.requestUser);
+    if (job.status !== (manual ? 'streaming' : 'persisting') || job.cancelRequested) return;
+    const now = Date.now();
+    const patch = {
         status: 'completed',
-        savedMessage: message,
+        savedMessage: makeAssistantMessage(job, now),
         savedMessageFloor,
         savedAt: null,
         persistedAt: now,
         chatSaved: false,
         finishedAt: now,
-    });
-    await persistSaveGenerateJob(job, { required: true });
+        updatedAt: now,
+        generateFinishedAt: job.generateFinishedAt || now,
+        manuallySaved: manual,
+    };
+    writeSaveGenerateJob(db, { ...job, ...patch });
+    touchSaveGenerateJob(job, patch);
+    if (manual) closeSaveGenerateJobSockets(job);
 }
 
 async function estimateGeneratedMessageFloor(job) {
@@ -1069,41 +1146,7 @@ async function persistSaveGenerateJob(job, { required = false } = {}) {
 
     try {
         const db = await getSaveGenerateDb(job.descriptor?.requestUser);
-        const payload = serializeSaveGenerateJobForPersistence(job);
-        const expiresAt = Number(job.updatedAt || Date.now()) + SAVE_GENERATE_JOB_TTL_MS;
-        db.prepare(`
-            INSERT INTO save_generate_jobs (
-                id,
-                user_handle,
-                chat_id,
-                status,
-                created_at,
-                updated_at,
-                finished_at,
-                expires_at,
-                payload
-            )
-            VALUES (@id, @userHandle, @chatId, @status, @createdAt, @updatedAt, @finishedAt, @expiresAt, @payload)
-            ON CONFLICT(id) DO UPDATE SET
-                user_handle = excluded.user_handle,
-                chat_id = excluded.chat_id,
-                status = excluded.status,
-                created_at = excluded.created_at,
-                updated_at = excluded.updated_at,
-                finished_at = excluded.finished_at,
-                expires_at = excluded.expires_at,
-                payload = excluded.payload
-        `).run({
-            id: job.id,
-            userHandle: job.userHandle,
-            chatId: normalizeChatId(job.save?.chatId || job.save?.file_name),
-            status: job.status,
-            createdAt: Number(job.createdAt || Date.now()),
-            updatedAt: Number(job.updatedAt || Date.now()),
-            finishedAt: job.finishedAt || null,
-            expiresAt,
-            payload: JSON.stringify(payload),
-        });
+        writeSaveGenerateJob(db, job);
         return true;
     } catch (error) {
         if (required) {
